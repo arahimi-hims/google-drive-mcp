@@ -1,16 +1,22 @@
 import { z } from 'zod';
 import type { drive_v3 } from 'googleapis';
-import { existsSync, statSync, createReadStream } from 'fs';
-import { mkdtemp, readFile, writeFile, rm } from 'fs/promises';
-import { tmpdir } from 'os';
-import { basename, extname, join } from 'path';
-import { PDFDocument } from 'pdf-lib';
+import { Readable } from 'stream';
+import { basename, extname } from 'path';
+import pdfLib from 'pdf-lib';
+const { PDFDocument } = pdfLib;
 import type { ToolDefinition, ToolContext, ToolResult } from '../types.js';
 import { errorResponse } from '../types.js';
-import { escapeDriveQuery, getMimeTypeFromFilename, TEXT_MIME_TYPES } from '../utils.js';
+import { escapeDriveQuery, getMimeTypeFromFilename, isTextMime, TEXT_MIME_TYPES, ALL_DRIVES_LIST_PARAMS, PARENT_SCOPED_LIST_PARAMS, DRIVE_ORDER_BY_VALUES } from '../utils.js';
+import { downloadTextContent } from './text-content.js';
+import { toNodeReadable } from '../utils/streams.js';
 import { downloadDriveFile, GOOGLE_WORKSPACE_EXPORT_FORMATS } from '../download-file.js';
-import { getSecureTokenPath } from '../auth/utils.js';
-import { SCOPE_ALIASES, SCOPE_PRESETS, resolveOAuthScopes } from '../auth/scopes.js';
+import { getSecureTokenPath, secureTokenFileExists } from '../auth/utils.js';
+import { SCOPE_ALIASES, SCOPE_PRESETS, resolveOAuthScopes, splitScopes } from '../auth/scopes.js';
+import { getActiveAuthMode, describeBypassedTokens, allAuthModeOverrideEnvVars, type ActiveAuthMode } from '../auth/externalAuth.js';
+import { getEffectiveIdentity, type EffectiveIdentity } from '../auth/identity.js';
+import { requestsProbeScope, runApiProbe, type ApiProbeResult } from './apiProbe.js';
+import { withRetry, UPLOAD_TIMEOUT_MS } from '../utils/retry.js';
+import { hostFileExists, hostFileSize, openHostFile, readHostFile, withScratchDir, type ScratchDir } from '../utils/hostFiles.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -44,6 +50,8 @@ const SearchSchema = z.object({
   pageSize: z.number().int().min(1).max(100).optional(),
   pageToken: z.string().optional(),
   rawQuery: z.boolean().optional(),
+  orderBy: z.enum(DRIVE_ORDER_BY_VALUES).optional().default("modifiedTime desc")
+    .describe("Sort order for results."),
 });
 
 const CreateTextFileSchema = z.object({
@@ -56,6 +64,11 @@ const UpdateTextFileSchema = z.object({
   fileId: z.string().min(1, "File ID is required"),
   content: z.string(),
   name: z.string().optional()
+});
+
+const ReadTextFileSchema = z.object({
+  fileId: z.string().min(1, "File ID is required"),
+  maxLength: z.number().int().min(1).optional()
 });
 
 const CreateFolderSchema = z.object({
@@ -111,12 +124,16 @@ const UnlockFileSchema = z.object({
 });
 
 const UploadFileSchema = z.object({
-  localPath: z.string().min(1, "Local file path is required"),
+  localPath: z.string().min(1).optional(),
+  contentBase64: z.string().min(1).optional(),
+  fileId: z.string().min(1).optional(),
   name: z.string().optional(),
   parentFolderId: z.string().optional(),
   mimeType: z.string().optional(),
   convertToGoogleFormat: z.boolean().optional()
 });
+// "Exactly one content source" is checked in the handler, not refined here: the
+// message names the sources this server offers, and that depends on the context.
 
 const DownloadFileSchema = z.object({
   fileId: z.string().min(1, "File ID is required"),
@@ -131,10 +148,22 @@ const ListPermissionsSchema = z.object({
 
 const AddPermissionSchema = z.object({
   fileId: z.string().min(1, "File ID is required"),
-  emailAddress: z.string().email("Valid email is required"),
+  emailAddress: z.string().email("Valid email is required").optional(),
+  domain: z.string().min(1, "Domain is required").optional(),
   role: z.enum(["owner", "organizer", "fileOrganizer", "writer", "commenter", "reader"]).default("reader"),
   type: z.enum(["user", "group", "domain", "anyone"]).default("user"),
   sendNotificationEmail: z.boolean().optional().default(false),
+  emailMessage: z.string().optional(),
+  allowFileDiscovery: z.boolean().optional(),
+}).superRefine((data, ctx) => {
+  if ((data.type === "user" || data.type === "group") && !data.emailAddress) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["emailAddress"],
+      message: "emailAddress is required when type is 'user' or 'group'" });
+  }
+  if (data.type === "domain" && !data.domain) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["domain"],
+      message: "domain is required when type is 'domain'" });
+  }
 });
 
 const UpdatePermissionSchema = z.object({
@@ -158,6 +187,7 @@ const ShareFileSchema = z.object({
   emailAddress: z.string().email("Valid email is required"),
   role: z.enum(["writer", "commenter", "reader"]).default("reader"),
   sendNotificationEmail: z.boolean().optional().default(true),
+  emailMessage: z.string().optional(),
 });
 
 const ConvertPdfToGoogleDocSchema = z.object({
@@ -180,8 +210,11 @@ const UploadPdfWithSplitSchema = z.object({
   namePrefix: z.string().optional(),
 });
 
-async function splitPdfIntoChunkFiles(localPath: string, maxPagesPerChunk: number): Promise<{ tempDir: string; files: string[] }> {
-  const sourceBytes = await readFile(localPath);
+/**
+ * Splits the PDF bytes into parts of at most maxPagesPerChunk pages, written to
+ * the scratch directory as part-1.pdf, part-2.pdf, … Returns their names.
+ */
+async function splitPdfIntoChunkFiles(sourceBytes: Buffer, maxPagesPerChunk: number, scratch: ScratchDir): Promise<string[]> {
   const source = await PDFDocument.load(sourceBytes);
   const pageCount = source.getPageCount();
 
@@ -189,7 +222,6 @@ async function splitPdfIntoChunkFiles(localPath: string, maxPagesPerChunk: numbe
     throw new Error('PDF contains no pages.');
   }
 
-  const tempDir = await mkdtemp(join(tmpdir(), 'gdrive-mcp-split-'));
   const files: string[] = [];
 
   for (let start = 0, part = 1; start < pageCount; start += maxPagesPerChunk, part++) {
@@ -199,12 +231,12 @@ async function splitPdfIntoChunkFiles(localPath: string, maxPagesPerChunk: numbe
     for (const page of pages) chunkDoc.addPage(page);
 
     const chunkBytes = await chunkDoc.save();
-    const chunkPath = join(tempDir, `part-${part}.pdf`);
-    await writeFile(chunkPath, chunkBytes);
-    files.push(chunkPath);
+    const chunkName = `part-${part}.pdf`;
+    await scratch.write(chunkName, chunkBytes);
+    files.push(chunkName);
   }
 
-  return { tempDir, files };
+  return files;
 }
 
 const GetRevisionsSchema = z.object({
@@ -219,14 +251,65 @@ const RestoreRevisionSchema = z.object({
   confirm: z.boolean().optional().default(false),
 });
 
+const AuthGetStatusSchema = z.object({
+  checkApis: z.boolean().optional(),
+});
+
 const AuthTestFileAccessSchema = z.object({
   fileId: z.string().optional(),
 });
 
+const ManageAccountsSchema = z.object({
+  action: z.enum(['list', 'add', 'remove', 'set_default']),
+  // Nullable so a client can pass JSON `null` to `set_default` to clear the current
+  // default (per the tool description); add/remove still reject a missing/null alias.
+  account_id: z.string().nullable().optional(),
+});
+
+// Give the user up to 5 minutes to complete OAuth consent before giving up.
+const ADD_ACCOUNT_CONSENT_TIMEOUT_MS = 5 * 60 * 1000;
+
+/**
+ * Race an in-flight account-add's `completion` against a timeout. On timeout (or any
+ * failure) call `cancel()` to stop the embedded OAuth callback server, so we don't leak
+ * the listening port or let a late consent silently register the account after we've
+ * reported failure. `cancel()` is idempotent, so the success path's own teardown
+ * (in `addAccountFlow`) is unaffected.
+ */
+export async function awaitConsentCompletion<T>(
+  result: { completion: Promise<T>; cancel: () => Promise<void> },
+  timeoutMs: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Timed out after ${timeoutMs / 1000}s waiting for OAuth consent.`)),
+      timeoutMs,
+    );
+  });
+  try {
+    return await Promise.race([result.completion, timeout]);
+  } catch (err) {
+    await result.cancel().catch(() => undefined);
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Map a `set_default` `account_id` to its target. A non-empty string is a real alias
+ * (including the literal "null"); JSON `null`, `undefined`, or an empty string all clear
+ * the current default.
+ */
+export function resolveSetDefaultTarget(account_id: string | null | undefined): string | null {
+  return typeof account_id === 'string' && account_id.length > 0 ? account_id : null;
+}
+
 function getGrantedScopesFromAuthClient(ctx: ToolContext): string[] {
   const scopeRaw = ctx.authClient?.credentials?.scope;
   if (!scopeRaw || typeof scopeRaw !== 'string') return [];
-  return [...new Set(scopeRaw.split(' ').map((s: string) => s.trim()).filter(Boolean))];
+  return splitScopes(scopeRaw);
 }
 
 function resolveScopeStatus(ctx: ToolContext): { requestedScopes: string[]; grantedScopes: string[]; missingScopes: string[] } {
@@ -236,6 +319,110 @@ function resolveScopeStatus(ctx: ToolContext): { requestedScopes: string[]; gran
   return { requestedScopes, grantedScopes, missingScopes };
 }
 
+export type AuthDiagnosticStatus =
+  | 'needs_reauth'
+  | 'scope_mismatch'
+  | 'identity_error'
+  | 'warning'
+  | 'ok';
+
+/**
+ * The authGetStatus verdict, ordered most-actionable first. Extracted as a pure
+ * function so the ladder's ordering — the subtle part — stays unit-testable.
+ *
+ * needs_reauth outranks everything in oauth mode: a missing token/refresh token
+ * is the root cause and a failing about.get is just its symptom (a refresh
+ * token is meaningless for service-account/external modes, so it's oauth-only).
+ *
+ * A *reliable* scope shortfall (grantedScopes known and short) outranks
+ * identity_error: an under-scoped token's about.get 403 IS the symptom of the
+ * missing scope, so re-auth-with-scopes is the real fix — don't send the user
+ * chasing an identity problem. The reliability guard matters because
+ * grantedScopes is often empty for disk-loaded tokens (making missingScopes
+ * falsely list everything); when it's empty we fall through to identity_error
+ * so a genuine wrong/empty identity isn't masked, and the trailing
+ * scope_mismatch preserves prior behavior for that empty case. warning is last
+ * so it never masks a specific diagnosis.
+ */
+export function computeAuthStatus(input: {
+  authMode: ActiveAuthMode;
+  tokenFileExists: boolean;
+  hasRefreshToken: boolean;
+  grantedScopes: string[];
+  missingScopes: string[];
+  identityError: boolean;
+  warningCount: number;
+}): AuthDiagnosticStatus {
+  const scopesReliable = input.grantedScopes.length > 0;
+  return (input.authMode === 'oauth' && (!input.tokenFileExists || !input.hasRefreshToken)) ? 'needs_reauth'
+    : (scopesReliable && input.missingScopes.length > 0) ? 'scope_mismatch'
+    : input.identityError ? 'identity_error'
+    : input.missingScopes.length > 0 ? 'scope_mismatch'
+    : input.warningCount > 0 ? 'warning'
+    : 'ok';
+}
+
+type ProbedApi = 'drive' | 'docs' | 'sheets' | 'slides' | 'calendar';
+
+const API_PROBE_LABELS: Record<ProbedApi, string> = {
+  drive: 'Google Drive',
+  docs: 'Google Docs',
+  sheets: 'Google Sheets',
+  slides: 'Google Slides',
+  calendar: 'Google Calendar',
+};
+
+/** An id no file or calendar has, so a probe reads nothing: an enabled API answers 404. */
+const API_PROBE_ID = 'mcp-api-probe-nonexistent';
+
+/**
+ * authGetStatus' `checkApis`, started together with the identity lookup it shares
+ * a call with. Docs, Sheets, Slides and Calendar each get one read-only request.
+ * Drive is read from the identity lookup, which is already a Drive call, and is
+ * probed on its own only when that lookup failed. An API whose scope was not
+ * requested is skipped. With no usable client nothing is sent, since the requests
+ * would reach Google with no credentials.
+ */
+async function probeApis(
+  ctx: ToolContext,
+  requestedScopes: string[],
+  drive: drive_v3.Drive | undefined,
+  identity: Promise<EffectiveIdentity>,
+): Promise<Record<ProbedApi, ApiProbeResult>> {
+  const auth = ctx.authClient;
+  if (!auth) {
+    const noClient = (): ApiProbeResult => ({
+      status: 'unknown',
+      message: "No authenticated client (no account, or the default account's client could not be built), so no API was probed.",
+    });
+    return { drive: noClient(), docs: noClient(), sheets: noClient(), slides: noClient(), calendar: noClient() };
+  }
+  const probe = (
+    api: 'docs' | 'sheets' | 'slides' | 'calendar',
+    request: (signal: AbortSignal) => Promise<unknown>,
+  ): Promise<ApiProbeResult> =>
+    requestsProbeScope(requestedScopes, api)
+      ? runApiProbe(request)
+      : Promise.resolve({
+          status: 'unknown',
+          message: `Not checked: no ${API_PROBE_LABELS[api].replace(/^Google /, '')} scope requested`,
+        });
+  const driveResult = identity.then((who): Promise<ApiProbeResult> | ApiProbeResult => {
+    if (!who.error) return { status: 'enabled' };
+    return drive
+      ? runApiProbe((signal) => drive.about.get({ fields: 'kind' }, { signal }))
+      : { status: 'unknown', message: 'No authenticated Drive client' };
+  });
+  const [driveStatus, docs, sheets, slides, calendar] = await Promise.all([
+    driveResult,
+    probe('docs', (signal) => ctx.google.docs({ version: 'v1', auth }).documents.get({ documentId: API_PROBE_ID, fields: 'documentId' }, { signal })),
+    probe('sheets', (signal) => ctx.google.sheets({ version: 'v4', auth }).spreadsheets.get({ spreadsheetId: API_PROBE_ID, fields: 'spreadsheetId' }, { signal })),
+    probe('slides', (signal) => ctx.google.slides({ version: 'v1', auth }).presentations.get({ presentationId: API_PROBE_ID, fields: 'presentationId' }, { signal })),
+    probe('calendar', (signal) => ctx.getCalendar().calendars.get({ calendarId: API_PROBE_ID, fields: 'id' }, { signal })),
+  ]);
+  return { drive: driveStatus, docs, sheets, slides, calendar };
+}
+
 // ---------------------------------------------------------------------------
 // Tool definitions
 // ---------------------------------------------------------------------------
@@ -243,7 +430,7 @@ function resolveScopeStatus(ctx: ToolContext): { requestedScopes: string[]; gran
 export const toolDefinitions: ToolDefinition[] = [
   {
     name: "search",
-    description: "Search for files in Google Drive. Set rawQuery=true to pass a raw Google Drive API query supporting operators like modifiedTime, createdTime, mimeType, name contains, etc.",
+    description: "Search for files in Google Drive. Results are sorted most-recently-modified first by default; use orderBy for a different order. Set rawQuery=true to pass a raw Google Drive API query supporting operators like modifiedTime, createdTime, mimeType, name contains, etc.",
     inputSchema: {
       type: "object",
       properties: {
@@ -251,6 +438,7 @@ export const toolDefinitions: ToolDefinition[] = [
         pageSize: { type: "number", description: "Results per page (default 50, max 100)" },
         pageToken: { type: "string", description: "Token for next page of results" },
         rawQuery: { type: "boolean", description: "If true, pass query directly to Google Drive API without wrapping in fullText contains. Enables date filters, mimeType filters, etc." },
+        orderBy: { type: "string", description: "Sort order for results. Keys without 'desc' sort ascending, so 'modifiedTime' is oldest-first. When paging, repeat the same value on every pageToken call.", enum: [...DRIVE_ORDER_BY_VALUES], default: "modifiedTime desc" },
       },
       required: ["query"],
     },
@@ -279,6 +467,18 @@ export const toolDefinitions: ToolDefinition[] = [
         name: { type: "string", description: "New name (.txt or .md)" }
       },
       required: ["fileId", "content"]
+    }
+  },
+  {
+    name: "readTextFile",
+    description: "Read content of a text file (any text/* MIME type, e.g. text/plain, text/markdown, text/csv). For Google Docs, use readGoogleDoc.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        fileId: { type: "string", description: "ID of the file to read" },
+        maxLength: { type: "number", description: "Maximum number of characters (Unicode code points) to return; content beyond this is truncated" }
+      },
+      required: ["fileId"]
     }
   },
   {
@@ -366,17 +566,19 @@ export const toolDefinitions: ToolDefinition[] = [
   },
   {
     name: "uploadFile",
-    description: "Upload a local file (any type: image, audio, video, PDF, etc.) to Google Drive",
+    description: "Upload a file (any type: image, audio, video, PDF, etc.) to Google Drive. When fileId is provided, uploads the content as a new version of that existing file (in-place update) instead of creating a new file.",
     inputSchema: {
       type: "object",
       properties: {
-        localPath: { type: "string", description: "Absolute path to the local file to upload" },
-        name: { type: "string", description: "File name in Drive (defaults to local filename)" },
-        parentFolderId: { type: "string", description: "Parent folder ID or path (e.g., '/Work/Projects'). Creates folders if needed. Defaults to root." },
+        localPath: { type: "string", description: "Absolute path to the local file to upload (on the machine running this server). Provide either this or contentBase64, not both. The Drive file name defaults to this file's name." },
+        contentBase64: { type: "string", description: "Base64-encoded file content, sent in the request itself. For a client that has no file on the server's filesystem to name." },
+        fileId: { type: "string", description: "ID of an existing Drive file to update in place: the uploaded content becomes a new version of this file (same ID, revision history preserved). Omit to create a new file." },
+        name: { type: "string", description: "File name in Drive (required when creating a new file from contentBase64)" },
+        parentFolderId: { type: "string", description: "Parent folder ID or path (e.g., '/Work/Projects'). Creates folders if needed. Defaults to root. Not allowed with fileId (use moveItem to move a file)." },
         mimeType: { type: "string", description: "MIME type (auto-detected from extension if omitted)" },
-        convertToGoogleFormat: { type: "boolean", description: "Convert uploaded file to Google Workspace format (e.g., .docx to Google Doc, .xlsx to Google Sheet, .pptx to Google Slides). Defaults to false." }
+        convertToGoogleFormat: { type: "boolean", description: "Convert uploaded file to Google Workspace format (e.g., .docx to Google Doc, .xlsx to Google Sheet, .pptx to Google Slides). Defaults to false. Not allowed with fileId." }
       },
-      required: ["localPath"]
+      required: []
     }
   },
   {
@@ -412,17 +614,20 @@ export const toolDefinitions: ToolDefinition[] = [
   },
   {
     name: "addPermission",
-    description: "Add a sharing permission to a file",
+    description: "Add a sharing permission to a file. If the principal already holds a permission on the file, Drive updates that permission instead of creating a second one, and the requested role is applied even when it is a downgrade (asking for 'reader' for an existing 'writer' leaves them as 'reader'). Provide emailAddress for type 'user'/'group', domain for type 'domain', and neither for 'anyone'.",
     inputSchema: {
       type: "object",
       properties: {
         fileId: { type: "string", description: "Google Drive file ID" },
-        emailAddress: { type: "string", description: "Target user/group email" },
+        emailAddress: { type: "string", description: "Target user/group email. Required when type is 'user' or 'group'; ignored for 'domain'/'anyone'." },
+        domain: { type: "string", description: "Target domain, e.g. 'example.com'. Required when type is 'domain'; ignored otherwise." },
         role: { type: "string", enum: ["owner", "organizer", "fileOrganizer", "writer", "commenter", "reader"], description: "Permission role" },
         type: { type: "string", enum: ["user", "group", "domain", "anyone"], description: "Principal type" },
-        sendNotificationEmail: { type: "boolean", description: "Send notification email" }
+        sendNotificationEmail: { type: "boolean", description: "Send notification email" },
+        emailMessage: { type: "string", description: "Custom message to include in the notification email. Ignored unless sendNotificationEmail is true." },
+        allowFileDiscovery: { type: "boolean", description: "Only for type 'domain'/'anyone': false (default) = accessible with the link only; true = discoverable in search. Ignored for 'user'/'group'." }
       },
-      required: ["fileId", "emailAddress"]
+      required: ["fileId"]
     }
   },
   {
@@ -453,14 +658,15 @@ export const toolDefinitions: ToolDefinition[] = [
   },
   {
     name: "shareFile",
-    description: "Convenience wrapper to share a file with a user email",
+    description: "Convenience wrapper to share a file with a user email. If the user already holds a permission on the file, that permission's role is set to the requested one (even when it is a downgrade) instead of creating a duplicate.",
     inputSchema: {
       type: "object",
       properties: {
         fileId: { type: "string", description: "Google Drive file ID" },
         emailAddress: { type: "string", description: "User email" },
         role: { type: "string", enum: ["writer", "commenter", "reader"], description: "Access role" },
-        sendNotificationEmail: { type: "boolean", description: "Send notification email" }
+        sendNotificationEmail: { type: "boolean", description: "Send notification email" },
+        emailMessage: { type: "string", description: "Custom message to include in the notification email. Ignored unless sendNotificationEmail is true." }
       },
       required: ["fileId", "emailAddress"]
     }
@@ -533,9 +739,35 @@ export const toolDefinitions: ToolDefinition[] = [
     }
   },
   {
+    name: "manage_accounts",
+    description:
+      "Manage connected Google accounts. action='list' shows all connected accounts (no secrets). action='add' starts an OAuth flow for a new account identified by account_id (alias). action='remove' deletes local tokens for an account. action='set_default' picks which account is used when tool calls omit the `account` parameter.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "add", "remove", "set_default"],
+          description: "Which account-lifecycle operation to perform."
+        },
+        account_id: {
+          type: ["string", "null"],
+          description:
+            "Account alias. Required for add/remove/set_default. Must match /^[a-z0-9][a-z0-9_-]{0,31}$/ and not be reserved (e.g. 'default', 'all', '*'). Pass JSON null with set_default to clear the current default."
+        }
+      },
+      required: ["action"]
+    }
+  },
+  {
     name: "authGetStatus",
     description: "Show authentication/token status and scope diagnostics",
-    inputSchema: { type: "object", properties: {} }
+    inputSchema: {
+      type: "object",
+      properties: {
+        checkApis: { type: "boolean", description: "Also check whether the Drive, Docs, Sheets, Slides and Calendar APIs are enabled for the Google Cloud project behind the current credentials. Docs, Sheets, Slides and Calendar get one read-only request each (up to four extra API calls); Drive is read from the identity lookup. An API whose scope was not requested is skipped. Each is reported as enabled, disabled (with the URL to enable it) or unknown. Default false" }
+      }
+    }
   },
   {
     name: "authListScopes",
@@ -616,6 +848,65 @@ export const toolDefinitions: ToolDefinition[] = [
 // Handler
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Permission writes
+// ---------------------------------------------------------------------------
+// Drive can apply a different role than the one requested: `permissions.create`
+// upserts onto a permission the principal already holds, and the resulting role
+// is not always the requested one. Every permission write below compares the
+// role Drive returned against the request and never reports the request as
+// the result.
+
+function describeRole(role: string | null | undefined): string {
+  return role ? `'${role}'` : 'no role';
+}
+
+type PermissionRoleOutcome =
+  | { ok: true; role: string; corrected: false }
+  | { ok: true; role: string; corrected: true; initiallyApplied: string | null }
+  | { ok: false; detail: string };
+
+/**
+ * Reconcile the role Drive applied on a `permissions.create` with the role
+ * requested. On a mismatch, issue one corrective `permissions.update` and
+ * report what happened: success with the role Drive first applied (so the
+ * caller learns an existing permission was changed, including a downgrade),
+ * or a failure describing what Drive holds now.
+ */
+async function reconcileCreatedPermissionRole(
+  ctx: ToolContext,
+  drive: drive_v3.Drive,
+  fileId: string,
+  created: drive_v3.Schema$Permission,
+  requestedRole: string,
+): Promise<PermissionRoleOutcome> {
+  if (created.role === requestedRole) return { ok: true, role: requestedRole, corrected: false };
+  const applied = describeRole(created.role);
+  if (!created.id) {
+    return { ok: false, detail: `requested '${requestedRole}' but Drive applied ${applied} and returned no permission id to correct` };
+  }
+  try {
+    const corrected = await withRetry(
+      (signal) => drive.permissions.update({
+        fileId,
+        permissionId: created.id!,
+        requestBody: { role: requestedRole },
+        fields: 'id,role',
+        supportsAllDrives: true,
+      }, { signal }),
+      { ...ctx.runtimeConfig, retryMax: 0 },
+      'drive.permissions.update(reconcile)',
+      ctx.log
+    );
+    if (corrected.data.role === requestedRole) {
+      return { ok: true, role: requestedRole, corrected: true, initiallyApplied: created.role ?? null };
+    }
+    return { ok: false, detail: `requested '${requestedRole}' but Drive holds ${describeRole(corrected.data.role)} even after a corrective update` };
+  } catch (e: unknown) {
+    return { ok: false, detail: `requested '${requestedRole}' but Drive applied ${applied}, and the corrective update failed: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
 export async function handleTool(
   toolName: string,
   args: Record<string, unknown>,
@@ -628,7 +919,7 @@ export async function handleTool(
       if (!validation.success) {
         return errorResponse(validation.error.errors[0].message);
       }
-      const { query: userQuery, pageSize, pageToken, rawQuery } = validation.data;
+      const { query: userQuery, pageSize, pageToken, rawQuery, orderBy } = validation.data;
 
       let formattedQuery: string;
       if (rawQuery) {
@@ -641,15 +932,19 @@ export async function handleTool(
         formattedQuery = `fullText contains '${escapedQuery}' and trashed = false`;
       }
 
-      const res = await ctx.getDrive().files.list({
-        q: formattedQuery,
-        pageSize: Math.min(pageSize || 50, 100),
-        pageToken: pageToken,
-        fields: "nextPageToken, files(id, name, mimeType, createdTime, modifiedTime, size, parents)",
-        corpora: "allDrives",
-        includeItemsFromAllDrives: true,
-        supportsAllDrives: true
-      });
+      const res = await withRetry(
+        (signal) => ctx.getDrive().files.list({
+          q: formattedQuery,
+          pageSize: Math.min(pageSize || 50, 100),
+          pageToken: pageToken,
+          fields: "nextPageToken, files(id, name, mimeType, createdTime, modifiedTime, size, parents)",
+          orderBy,
+          ...ALL_DRIVES_LIST_PARAMS
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.list(search)',
+        ctx.log
+      );
 
       // Resolve folder paths from parent IDs (with dedup for concurrent lookups)
       const pathCache: Record<string, Promise<string>> = {};
@@ -658,11 +953,16 @@ export async function handleTool(
         if (folderId in pathCache) return pathCache[folderId];
         const promise = (async () => {
           try {
-            const folderRes = await ctx.getDrive().files.get({
-              fileId: folderId,
-              fields: "name, parents",
-              supportsAllDrives: true,
-            });
+            const folderRes = await withRetry(
+              (signal) => ctx.getDrive().files.get({
+                fileId: folderId,
+                fields: "name, parents",
+                supportsAllDrives: true,
+              }, { signal }),
+              ctx.runtimeConfig,
+              'drive.files.get(parentPath)',
+              ctx.log
+            );
             const name = folderRes.data.name || folderId;
             const parents = folderRes.data.parents;
             if (parents && parents.length > 0 && parents[0] !== folderId) {
@@ -689,11 +989,18 @@ export async function handleTool(
         }),
       );
 
-      ctx.log('Search results', { query: userQuery, rawQuery: !!rawQuery, resultCount: files.length });
+      ctx.log('Search results', { query: userQuery, rawQuery: !!rawQuery, orderBy, resultCount: files.length });
 
-      let response = `Found ${files.length} files:\n${fileLines.join("\n")}`;
+      // Name the ordering in the response: an unlabeled list invites the caller to
+      // pick "the most recent" by eye and get it wrong (#167).
+      let response = `Found ${files.length} files (ordered by ${orderBy}):\n${fileLines.join("\n")}`;
       if (res.data.nextPageToken) {
+        // Keep the token alone on its line — trailing text after an unquoted token
+        // invites the caller to carry it into the token value.
         response += `\n\nMore results available. Use pageToken: ${res.data.nextPageToken}`;
+        // orderBy has a default, so a follow-up call carrying only the token would
+        // silently fall back to `modifiedTime desc` and re-sort page 2 (#167).
+        response += `\nPass orderBy: ${orderBy} again to keep this ordering.`;
       }
 
       return {
@@ -727,14 +1034,19 @@ export async function handleTool(
         parents: [parentFolderId]
       };
 
-      const file = await ctx.getDrive().files.create({
-        requestBody: fileMetadata,
-        media: {
-          mimeType: fileMetadata.mimeType,
-          body: data.content,
-        },
-        supportsAllDrives: true
-      });
+      const file = await withRetry(
+        (signal) => ctx.getDrive().files.create({
+          requestBody: fileMetadata,
+          media: {
+            mimeType: fileMetadata.mimeType,
+            body: data.content,
+          },
+          supportsAllDrives: true
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0, apiTimeout: UPLOAD_TIMEOUT_MS },
+        'drive.files.create(textFile)',
+        ctx.log
+      );
 
       ctx.log('File created successfully', { fileId: file.data?.id });
       return {
@@ -754,15 +1066,20 @@ export async function handleTool(
       const data = validation.data;
 
       // Check file MIME type
-      const existingFile = await ctx.getDrive().files.get({
-        fileId: data.fileId,
-        fields: 'mimeType, name, parents',
-        supportsAllDrives: true
-      });
+      const existingFile = await withRetry(
+        (signal) => ctx.getDrive().files.get({
+          fileId: data.fileId,
+          fields: 'mimeType, name, parents',
+          supportsAllDrives: true
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(mimeCheck)',
+        ctx.log
+      );
 
       const currentMimeType = existingFile.data.mimeType || 'text/plain';
-      if (!Object.values(TEXT_MIME_TYPES).includes(currentMimeType)) {
-        return errorResponse("File is not a text or markdown file.");
+      if (!isTextMime(currentMimeType)) {
+        return errorResponse("File is not a text file (expected a text/* MIME type).");
       }
 
       const updateMetadata: { name?: string; mimeType?: string } = {};
@@ -772,22 +1089,77 @@ export async function handleTool(
         updateMetadata.mimeType = getMimeTypeFromFilename(data.name);
       }
 
-      const updatedFile = await ctx.getDrive().files.update({
-        fileId: data.fileId,
-        requestBody: updateMetadata,
-        media: {
-          mimeType: updateMetadata.mimeType || currentMimeType,
-          body: data.content
-        },
-        fields: 'id, name, modifiedTime, webViewLink',
-        supportsAllDrives: true
-      });
+      const updatedFile = await withRetry(
+        (signal) => ctx.getDrive().files.update({
+          fileId: data.fileId,
+          requestBody: updateMetadata,
+          media: {
+            mimeType: updateMetadata.mimeType || currentMimeType,
+            body: data.content
+          },
+          fields: 'id, name, modifiedTime, webViewLink',
+          supportsAllDrives: true
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0, apiTimeout: UPLOAD_TIMEOUT_MS },
+        'drive.files.update(textFile)',
+        ctx.log
+      );
 
       return {
         content: [{
           type: "text",
           text: `Updated file: ${updatedFile.data.name}\nModified: ${updatedFile.data.modifiedTime}`
         }],
+        isError: false
+      };
+    }
+
+    case "readTextFile": {
+      const validation = ReadTextFileSchema.safeParse(args);
+      if (!validation.success) {
+        return errorResponse(validation.error.errors[0].message);
+      }
+      const data = validation.data;
+
+      const metadata = await withRetry(
+        (signal) => ctx.getDrive().files.get({
+          fileId: data.fileId,
+          fields: 'mimeType, name',
+          supportsAllDrives: true
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(readTextFile)',
+        ctx.log
+      );
+
+      const mimeType = metadata.data.mimeType || '';
+      const fileName = metadata.data.name || 'unknown';
+
+      if (!isTextMime(mimeType)) {
+        return errorResponse(
+          `File "${fileName}" has MIME type "${mimeType}", which is not a text/* type. ` +
+          `For Google Docs, use readGoogleDoc instead.`
+        );
+      }
+
+      const fullContent = await downloadTextContent(ctx.getDrive(), data.fileId);
+      // Length/truncation are measured in Unicode code points (whole characters),
+      // so truncation never splits a surrogate pair and the reported length matches
+      // the 0-based code-point offsets used by insertText/deleteRange.
+      const codePoints = Array.from(fullContent);
+      const originalLength = codePoints.length;
+      const truncated = data.maxLength !== undefined && originalLength > data.maxLength;
+      const content = truncated ? codePoints.slice(0, data.maxLength).join('') : fullContent;
+
+      const header =
+        `File: ${fileName}\n` +
+        `MIME type: ${mimeType}\n` +
+        `Length: ${originalLength} characters\n` +
+        `Truncated: ${truncated ? `yes (showing first ${data.maxLength})` : 'no'}\n` +
+        `---\n`;
+
+      return {
+        content: [{ type: "text", text: header + content }],
         isError: false
       };
     }
@@ -815,11 +1187,16 @@ export async function handleTool(
         parents: [parentFolderId]
       };
 
-      const folder = await ctx.getDrive().files.create({
-        requestBody: folderMetadata,
-        fields: 'id, name, webViewLink',
-        supportsAllDrives: true
-      });
+      const folder = await withRetry(
+        (signal) => ctx.getDrive().files.create({
+          requestBody: folderMetadata,
+          fields: 'id, name, webViewLink',
+          supportsAllDrives: true
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.files.create(folder)',
+        ctx.log
+      );
 
       ctx.log('Folder created successfully', { folderId: folder.data.id, name: folder.data.name });
 
@@ -842,15 +1219,21 @@ export async function handleTool(
       // Default to root if no folder specified
       const targetFolderId = data.folderId || 'root';
 
-      const res = await ctx.getDrive().files.list({
-        q: `'${targetFolderId}' in parents and trashed = false`,
-        pageSize: Math.min(data.pageSize || 50, 100),
-        pageToken: data.pageToken,
-        fields: "nextPageToken, files(id, name, mimeType, modifiedTime, size)",
-        orderBy: "name",
-        includeItemsFromAllDrives: true,
-        supportsAllDrives: true
-      });
+      const res = await withRetry(
+        (signal) => ctx.getDrive().files.list({
+          q: `'${targetFolderId}' in parents and trashed = false`,
+          pageSize: Math.min(data.pageSize || 50, 100),
+          pageToken: data.pageToken,
+          fields: "nextPageToken, files(id, name, mimeType, modifiedTime, size)",
+          orderBy: "name",
+          // Parent-scoped: two flags only, no corpora=allDrives, so the listing
+          // can never come back as an incompleteSearch partial result (#137).
+          ...PARENT_SCOPED_LIST_PARAMS
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.list(folder)',
+        ctx.log
+      );
 
       const files = res.data.files || [];
       const formattedFiles = files.map((file: drive_v3.Schema$File) => {
@@ -876,11 +1259,16 @@ export async function handleTool(
       }
       const data = validation.data;
 
-      const res = await ctx.getDrive().drives.list({
-        pageSize: Math.min(data.pageSize || 50, 100),
-        pageToken: data.pageToken,
-        fields: 'nextPageToken, drives(id, name, createdTime, hidden)'
-      });
+      const res = await withRetry(
+        (signal) => ctx.getDrive().drives.list({
+          pageSize: Math.min(data.pageSize || 50, 100),
+          pageToken: data.pageToken,
+          fields: 'nextPageToken, drives(id, name, createdTime, hidden)'
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.drives.list',
+        ctx.log
+      );
 
       const drives = res.data.drives || [];
       if (drives.length === 0) {
@@ -909,16 +1297,26 @@ export async function handleTool(
       }
       const data = validation.data;
 
-      const item = await ctx.getDrive().files.get({ fileId: data.itemId, fields: 'name', supportsAllDrives: true });
+      const item = await withRetry(
+        (signal) => ctx.getDrive().files.get({ fileId: data.itemId, fields: 'name', supportsAllDrives: true }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(deleteItem)',
+        ctx.log
+      );
 
       // Move to trash instead of permanent deletion
-      await ctx.getDrive().files.update({
-        fileId: data.itemId,
-        requestBody: {
-          trashed: true
-        },
-        supportsAllDrives: true
-      });
+      await withRetry(
+        (signal) => ctx.getDrive().files.update({
+          fileId: data.itemId,
+          requestBody: {
+            trashed: true
+          },
+          supportsAllDrives: true
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.files.update(trash)',
+        ctx.log
+      );
 
       ctx.log('Item moved to trash successfully', { itemId: data.itemId, name: item.data.name });
       return {
@@ -935,17 +1333,27 @@ export async function handleTool(
       const data = validation.data;
 
       // If it's a text file, check extension
-      const item = await ctx.getDrive().files.get({ fileId: data.itemId, fields: 'name, mimeType', supportsAllDrives: true });
+      const item = await withRetry(
+        (signal) => ctx.getDrive().files.get({ fileId: data.itemId, fields: 'name, mimeType', supportsAllDrives: true }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(renameItem)',
+        ctx.log
+      );
       if (Object.values(TEXT_MIME_TYPES).includes(item.data.mimeType || '')) {
         ctx.validateTextFileExtension(data.newName);
       }
 
-      const updatedItem = await ctx.getDrive().files.update({
-        fileId: data.itemId,
-        requestBody: { name: data.newName },
-        fields: 'id, name, modifiedTime',
-        supportsAllDrives: true
-      });
+      const updatedItem = await withRetry(
+        (signal) => ctx.getDrive().files.update({
+          fileId: data.itemId,
+          requestBody: { name: data.newName },
+          fields: 'id, name, modifiedTime',
+          supportsAllDrives: true
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.files.update(rename)',
+        ctx.log
+      );
 
       return {
         content: [{
@@ -972,23 +1380,38 @@ export async function handleTool(
         return errorResponse("Cannot move a folder into itself.");
       }
 
-      const item = await ctx.getDrive().files.get({ fileId: data.itemId, fields: 'name, parents', supportsAllDrives: true });
+      const item = await withRetry(
+        (signal) => ctx.getDrive().files.get({ fileId: data.itemId, fields: 'name, parents', supportsAllDrives: true }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(moveItem)',
+        ctx.log
+      );
 
       // Perform move
-      await ctx.getDrive().files.update({
-        fileId: data.itemId,
-        addParents: destinationFolderId,
-        removeParents: item.data.parents?.join(',') || '',
-        fields: 'id, name, parents',
-        supportsAllDrives: true
-      });
+      await withRetry(
+        (signal) => ctx.getDrive().files.update({
+          fileId: data.itemId,
+          addParents: destinationFolderId,
+          removeParents: item.data.parents?.join(',') || '',
+          fields: 'id, name, parents',
+          supportsAllDrives: true
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.files.update(move)',
+        ctx.log
+      );
 
       // Get the destination folder name for a nice response
-      const destinationFolder = await ctx.getDrive().files.get({
-        fileId: destinationFolderId,
-        fields: 'name',
-        supportsAllDrives: true
-      });
+      const destinationFolder = await withRetry(
+        (signal) => ctx.getDrive().files.get({
+          fileId: destinationFolderId,
+          fields: 'name',
+          supportsAllDrives: true
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(destinationFolder)',
+        ctx.log
+      );
 
       return {
         content: [{
@@ -1007,11 +1430,16 @@ export async function handleTool(
       const data = validation.data;
 
       // Get original file info
-      const originalFile = await ctx.getDrive().files.get({
-        fileId: data.fileId,
-        fields: 'name,parents',
-        supportsAllDrives: true
-      });
+      const originalFile = await withRetry(
+        (signal) => ctx.getDrive().files.get({
+          fileId: data.fileId,
+          fields: 'name,parents',
+          supportsAllDrives: true
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(copySource)',
+        ctx.log
+      );
 
       const copyMetadata: any = {
         name: data.newName || `Copy of ${originalFile.data.name}`
@@ -1024,12 +1452,17 @@ export async function handleTool(
         copyMetadata.parents = originalFile.data.parents;
       }
 
-      const response = await ctx.getDrive().files.copy({
-        fileId: data.fileId,
-        requestBody: copyMetadata,
-        fields: 'id,name,webViewLink,parents',
-        supportsAllDrives: true
-      });
+      const response = await withRetry(
+        (signal) => ctx.getDrive().files.copy({
+          fileId: data.fileId,
+          requestBody: copyMetadata,
+          fields: 'id,name,webViewLink,parents',
+          supportsAllDrives: true
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.files.copy',
+        ctx.log
+      );
 
       return {
         content: [{ type: "text", text: `Successfully copied file as "${response.data.name}"\nNew file ID: ${response.data.id}\nLink: ${response.data.webViewLink}` }],
@@ -1047,26 +1480,36 @@ export async function handleTool(
       const parentId = await ctx.resolveFolderId(data.parentFolderId);
 
       // Get target file metadata for default name
-      const targetFile = await ctx.getDrive().files.get({
-        fileId: data.targetFileId,
-        fields: 'id, name, mimeType',
-        supportsAllDrives: true
-      });
+      const targetFile = await withRetry(
+        (signal) => ctx.getDrive().files.get({
+          fileId: data.targetFileId,
+          fields: 'id, name, mimeType',
+          supportsAllDrives: true
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(shortcutTarget)',
+        ctx.log
+      );
 
       const shortcutName = data.shortcutName || targetFile.data.name || 'Shortcut';
 
-      const shortcut = await ctx.getDrive().files.create({
-        requestBody: {
-          name: shortcutName,
-          mimeType: SHORTCUT_MIME_TYPE,
-          shortcutDetails: {
-            targetId: data.targetFileId
+      const shortcut = await withRetry(
+        (signal) => ctx.getDrive().files.create({
+          requestBody: {
+            name: shortcutName,
+            mimeType: SHORTCUT_MIME_TYPE,
+            shortcutDetails: {
+              targetId: data.targetFileId
+            },
+            parents: [parentId]
           },
-          parents: [parentId]
-        },
-        fields: 'id, name, webViewLink, shortcutDetails',
-        supportsAllDrives: true
-      });
+          fields: 'id, name, webViewLink, shortcutDetails',
+          supportsAllDrives: true
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.files.create(shortcut)',
+        ctx.log
+      );
 
       ctx.log('Shortcut created', {
         shortcutId: shortcut.data.id,
@@ -1090,11 +1533,16 @@ export async function handleTool(
       }
       const data = validation.data;
 
-      const fileInfo = await ctx.getDrive().files.get({
-        fileId: data.fileId,
-        fields: 'id, name, contentRestrictions',
-        supportsAllDrives: true
-      });
+      const fileInfo = await withRetry(
+        (signal) => ctx.getDrive().files.get({
+          fileId: data.fileId,
+          fields: 'id, name, contentRestrictions',
+          supportsAllDrives: true
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(lockCheck)',
+        ctx.log
+      );
 
       const existingRestrictions = fileInfo.data.contentRestrictions || [];
       if (existingRestrictions.some((r) => r.readOnly)) {
@@ -1107,17 +1555,22 @@ export async function handleTool(
         };
       }
 
-      await ctx.getDrive().files.update({
-        fileId: data.fileId,
-        requestBody: {
-          contentRestrictions: [{
-            readOnly: true,
-            reason: data.reason || 'Locked via MCP',
-            ownerRestricted: data.ownerRestricted ?? false
-          }]
-        },
-        supportsAllDrives: true
-      });
+      await withRetry(
+        (signal) => ctx.getDrive().files.update({
+          fileId: data.fileId,
+          requestBody: {
+            contentRestrictions: [{
+              readOnly: true,
+              reason: data.reason || 'Locked via MCP',
+              ownerRestricted: data.ownerRestricted ?? false
+            }]
+          },
+          supportsAllDrives: true
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.files.update(lock)',
+        ctx.log
+      );
 
       ctx.log('File locked', { fileId: data.fileId, name: fileInfo.data.name, reason: data.reason });
 
@@ -1137,11 +1590,16 @@ export async function handleTool(
       }
       const data = validation.data;
 
-      const fileInfo = await ctx.getDrive().files.get({
-        fileId: data.fileId,
-        fields: 'id, name, contentRestrictions',
-        supportsAllDrives: true
-      });
+      const fileInfo = await withRetry(
+        (signal) => ctx.getDrive().files.get({
+          fileId: data.fileId,
+          fields: 'id, name, contentRestrictions',
+          supportsAllDrives: true
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(unlockCheck)',
+        ctx.log
+      );
 
       const existingRestrictions = fileInfo.data.contentRestrictions || [];
       if (!existingRestrictions.some((r) => r.readOnly)) {
@@ -1154,13 +1612,18 @@ export async function handleTool(
         };
       }
 
-      await ctx.getDrive().files.update({
-        fileId: data.fileId,
-        requestBody: {
-          contentRestrictions: [{ readOnly: false }]
-        },
-        supportsAllDrives: true
-      });
+      await withRetry(
+        (signal) => ctx.getDrive().files.update({
+          fileId: data.fileId,
+          requestBody: {
+            contentRestrictions: [{ readOnly: false }]
+          },
+          supportsAllDrives: true
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.files.update(unlock)',
+        ctx.log
+      );
 
       ctx.log('File unlocked', { fileId: data.fileId, name: fileInfo.data.name });
 
@@ -1180,16 +1643,74 @@ export async function handleTool(
       }
       const data = validation.data;
 
-      // Validate local file exists
-      if (!existsSync(data.localPath)) {
-        return errorResponse(`File not found: ${data.localPath}`);
+      if (!!data.localPath === !!data.contentBase64) {
+        // Where server paths are denied the tool is listed without localPath,
+        // so the message must not send the caller looking for it.
+        return errorResponse(
+          ctx.hostFilesystem === 'allowed'
+            ? 'Provide exactly one of localPath or contentBase64'
+            : 'Provide contentBase64',
+        );
       }
 
-      const stats = statSync(data.localPath);
-      const fileName = data.name || data.localPath.split(/[\\/]/).pop() || 'upload';
+      if (data.fileId && data.convertToGoogleFormat) {
+        return errorResponse('convertToGoogleFormat cannot be combined with fileId (in-place update).');
+      }
+      if (data.fileId && data.parentFolderId) {
+        return errorResponse('parentFolderId cannot be combined with fileId (in-place update). Use moveItem to move a file.');
+      }
+
+      let contentBuffer: Buffer | undefined;
+      let contentSize: number;
+      if (data.localPath) {
+        // Validate local file exists
+        if (!hostFileExists(ctx, data.localPath)) {
+          return errorResponse(`File not found: ${data.localPath}`);
+        }
+        contentSize = hostFileSize(ctx, data.localPath);
+      } else {
+        // Node's base64 decoder silently drops invalid characters rather than
+        // throwing, so validate the payload before decoding to avoid uploading
+        // truncated/empty content as a "success".
+        const b64 = data.contentBase64!.replace(/\s/g, '');
+        if (!b64 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) {
+          return errorResponse('contentBase64 is not valid base64-encoded content.');
+        }
+        contentBuffer = Buffer.from(b64, 'base64');
+        contentSize = contentBuffer.length;
+      }
+      const mediaBody = () => contentBuffer ? Readable.from(contentBuffer) : openHostFile(ctx, data.localPath!);
+
+      const fileName = data.name || data.localPath?.split(/[\\/]/).pop() || '';
+      if (!fileName && !data.fileId) {
+        return errorResponse('name is required when creating a new file from contentBase64.');
+      }
       const ext = fileName.split('.').pop()?.toLowerCase() || '';
-      const detectedMime = data.mimeType || BINARY_MIME_TYPES[ext] || 'application/octet-stream';
-      const parentId = await ctx.resolveFolderId(data.parentFolderId);
+      let detectedMime = data.mimeType || BINARY_MIME_TYPES[ext] || '';
+      if (!detectedMime && data.fileId) {
+        // In-place update with no MIME hint: reuse the existing file's MIME type
+        const existing = await withRetry(
+          (signal) => ctx.getDrive().files.get({
+            fileId: data.fileId,
+            fields: 'mimeType',
+            supportsAllDrives: true
+          }, { signal }),
+          ctx.runtimeConfig,
+          'drive.files.get(uploadMimeLookup)',
+          ctx.log
+        );
+        const existingMime = existing.data.mimeType || '';
+        if (existingMime.startsWith('application/vnd.google-apps')) {
+          return errorResponse(
+            `File ${data.fileId} is a Google Workspace file (${existingMime}). ` +
+            `Specify mimeType (e.g. the Office format of the uploaded content) so Drive can convert it.`
+          );
+        }
+        detectedMime = existingMime;
+      }
+      if (!detectedMime) {
+        detectedMime = 'application/octet-stream';
+      }
 
       // Google Workspace conversion mapping
       const GOOGLE_FORMAT_MAP: Record<string, string> = {
@@ -1212,34 +1733,67 @@ export async function handleTool(
 
       const uploadName = targetMimeType ? fileName.replace(/\.[^.]+$/, '') : fileName;
 
-      ctx.log('Uploading file', { localPath: data.localPath, name: uploadName, mimeType: detectedMime, convertToGoogle: !!targetMimeType, size: stats.size });
+      ctx.log('Uploading file', { localPath: data.localPath, fileId: data.fileId, name: uploadName, mimeType: detectedMime, convertToGoogle: !!targetMimeType, size: contentSize });
 
-      const requestBody: any = {
-        name: uploadName,
-        parents: [parentId]
-      };
-      if (targetMimeType) {
-        requestBody.mimeType = targetMimeType;
+      let file: { data?: drive_v3.Schema$File };
+      if (data.fileId) {
+        // In-place update: upload content as a new version of the existing file.
+        // The stored file's mimeType is intentionally left unchanged (new-version
+        // semantics, not a type change) — only the content/revision is replaced.
+        const requestBody: any = {};
+        if (data.name) {
+          requestBody.name = data.name;
+        }
+        file = await withRetry(
+          (signal) => ctx.getDrive().files.update({
+            fileId: data.fileId,
+            requestBody,
+            media: {
+              mimeType: detectedMime,
+              body: mediaBody()
+            },
+            fields: 'id, name, size, mimeType, webViewLink',
+            supportsAllDrives: true
+          }, { signal }),
+          { ...ctx.runtimeConfig, retryMax: 0, apiTimeout: UPLOAD_TIMEOUT_MS },
+          'drive.files.update(uploadInPlace)',
+          ctx.log
+        );
+      } else {
+        const parentId = await ctx.resolveFolderId(data.parentFolderId);
+        const requestBody: any = {
+          name: uploadName,
+          parents: [parentId]
+        };
+        if (targetMimeType) {
+          requestBody.mimeType = targetMimeType;
+        }
+        file = await withRetry(
+          (signal) => ctx.getDrive().files.create({
+            requestBody,
+            media: {
+              mimeType: detectedMime,
+              body: mediaBody()
+            },
+            fields: 'id, name, size, mimeType, webViewLink',
+            supportsAllDrives: true
+          }, { signal }),
+          { ...ctx.runtimeConfig, retryMax: 0, apiTimeout: UPLOAD_TIMEOUT_MS },
+          'drive.files.create(upload)',
+          ctx.log
+        );
       }
 
-      const file = await ctx.getDrive().files.create({
-        requestBody,
-        media: {
-          mimeType: detectedMime,
-          body: createReadStream(data.localPath)
-        },
-        fields: 'id, name, size, mimeType, webViewLink',
-        supportsAllDrives: true
-      });
-
-      ctx.log('File uploaded successfully', { fileId: file.data?.id });
+      ctx.log('File uploaded successfully', { fileId: file.data?.id, updated: !!data.fileId });
       return {
         content: [{
           type: "text",
           text: [
-            `Uploaded: ${file.data?.name || fileName}`,
+            data.fileId
+              ? `Updated (new version): ${file.data?.name || fileName}`
+              : `Uploaded: ${file.data?.name || fileName}`,
             `ID: ${file.data?.id || 'unknown'}`,
-            `Size: ${file.data?.size || stats.size} bytes`,
+            `Size: ${file.data?.size || contentSize} bytes`,
             `Type: ${file.data?.mimeType || detectedMime}`,
             file.data?.webViewLink ? `Link: ${file.data.webViewLink}` : ''
           ].filter(Boolean).join('\n')
@@ -1254,7 +1808,7 @@ export async function handleTool(
         return errorResponse(validation.error.errors[0].message);
       }
       const data = validation.data;
-      const downloadResult = await downloadDriveFile(ctx.getDrive(), data, ctx.log);
+      const downloadResult = await downloadDriveFile(ctx.getDrive(), data, ctx.log, ctx.hostFilesystem);
 
       return {
         content: [{
@@ -1277,11 +1831,16 @@ export async function handleTool(
       if (!validation.success) return errorResponse(validation.error.errors[0].message);
       const data = validation.data;
 
-      const response = await ctx.getDrive().permissions.list({
-        fileId: data.fileId,
-        fields: 'permissions(id,type,role,emailAddress,domain,displayName,permissionDetails(inherited,inheritedFrom,permissionType))',
-        supportsAllDrives: true,
-      });
+      const response = await withRetry(
+        (signal) => ctx.getDrive().permissions.list({
+          fileId: data.fileId,
+          fields: 'permissions(id,type,role,emailAddress,domain,displayName,permissionDetails(inherited,inheritedFrom,permissionType))',
+          supportsAllDrives: true,
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.permissions.list',
+        ctx.log
+      );
 
       const permissions = response.data.permissions || [];
       if (permissions.length === 0) {
@@ -1306,19 +1865,48 @@ export async function handleTool(
       if (!validation.success) return errorResponse(validation.error.errors[0].message);
       const data = validation.data;
 
-      const response = await ctx.getDrive().permissions.create({
-        fileId: data.fileId,
-        requestBody: {
-          type: data.type,
-          role: data.role,
-          emailAddress: data.emailAddress,
-        },
-        sendNotificationEmail: data.sendNotificationEmail,
-        fields: 'id,type,role,emailAddress',
-        supportsAllDrives: true,
-      });
+      const response = await withRetry(
+        (signal) => ctx.getDrive().permissions.create({
+          fileId: data.fileId,
+          requestBody: {
+            type: data.type,
+            role: data.role,
+            ...((data.type === "user" || data.type === "group") && { emailAddress: data.emailAddress }),
+            ...(data.type === "domain" && { domain: data.domain }),
+            ...((data.type === "anyone" || data.type === "domain") && data.allowFileDiscovery !== undefined && { allowFileDiscovery: data.allowFileDiscovery }),
+          },
+          sendNotificationEmail: data.sendNotificationEmail,
+          ...(data.emailMessage && { emailMessage: data.emailMessage }),
+          fields: 'id,type,role,emailAddress,domain,allowFileDiscovery',
+          supportsAllDrives: true,
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.permissions.create(addPermission)',
+        ctx.log
+      );
 
-      return { content: [{ type: 'text', text: `Permission added: ${response.data.id} (${response.data.role}) for ${response.data.emailAddress || data.emailAddress}` }], isError: false };
+      const principal = response.data.emailAddress || response.data.domain || data.emailAddress || data.domain || data.type;
+      const permissionId = response.data.id ?? 'unknown';
+      const outcome = await reconcileCreatedPermissionRole(ctx, ctx.getDrive(), data.fileId, response.data, data.role);
+      if (!outcome.ok) {
+        return {
+          content: [{
+            type: 'text',
+            text: `Permission MISMATCH for ${principal}: ${outcome.detail}. Verify with listPermissions and fix manually. Permission id: ${permissionId}`,
+          }],
+          isError: true,
+        };
+      }
+      if (outcome.corrected) {
+        return {
+          content: [{
+            type: 'text',
+            text: `Permission added for ${principal}: Drive initially applied ${describeRole(outcome.initiallyApplied)} instead of the requested '${data.role}' (most likely because ${principal} already held a permission on this file); that permission's role was changed to '${outcome.role}'. Permission id: ${permissionId}`,
+          }],
+          isError: false,
+        };
+      }
+      return { content: [{ type: 'text', text: `Permission added: ${permissionId} (${outcome.role}) for ${principal}` }], isError: false };
     }
 
     case "updatePermission": {
@@ -1326,14 +1914,28 @@ export async function handleTool(
       if (!validation.success) return errorResponse(validation.error.errors[0].message);
       const data = validation.data;
 
-      const response = await ctx.getDrive().permissions.update({
-        fileId: data.fileId,
-        permissionId: data.permissionId,
-        requestBody: { role: data.role },
-        fields: 'id,type,role,emailAddress',
-        supportsAllDrives: true,
-      });
+      const response = await withRetry(
+        (signal) => ctx.getDrive().permissions.update({
+          fileId: data.fileId,
+          permissionId: data.permissionId,
+          requestBody: { role: data.role },
+          fields: 'id,type,role,emailAddress',
+          supportsAllDrives: true,
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.permissions.update',
+        ctx.log
+      );
 
+      if (response.data.role !== data.role) {
+        return {
+          content: [{
+            type: 'text',
+            text: `Permission update MISMATCH: requested '${data.role}' for ${response.data.id ?? data.permissionId} but Drive reports ${describeRole(response.data.role)}. Verify with listPermissions.`,
+          }],
+          isError: true,
+        };
+      }
       return { content: [{ type: 'text', text: `Permission updated: ${response.data.id} => ${response.data.role}` }], isError: false };
     }
 
@@ -1344,11 +1946,16 @@ export async function handleTool(
 
       let permissionId: string | undefined = data.permissionId;
       if (!permissionId && data.emailAddress) {
-        const listed = await ctx.getDrive().permissions.list({
-          fileId: data.fileId,
-          fields: 'permissions(id,type,emailAddress)',
-          supportsAllDrives: true,
-        });
+        const listed = await withRetry(
+          (signal) => ctx.getDrive().permissions.list({
+            fileId: data.fileId,
+            fields: 'permissions(id,type,emailAddress)',
+            supportsAllDrives: true,
+          }, { signal }),
+          ctx.runtimeConfig,
+          'drive.permissions.list(removeLookup)',
+          ctx.log
+        );
         const found = (listed.data.permissions || []).find(
           (p) => p.type === 'user' && (p.emailAddress || '').toLowerCase() === data.emailAddress!.toLowerCase(),
         );
@@ -1362,11 +1969,16 @@ export async function handleTool(
         return errorResponse("Could not resolve a permission ID to remove");
       }
 
-      await ctx.getDrive().permissions.delete({
-        fileId: data.fileId,
-        permissionId,
-        supportsAllDrives: true,
-      });
+      await withRetry(
+        (signal) => ctx.getDrive().permissions.delete({
+          fileId: data.fileId,
+          permissionId,
+          supportsAllDrives: true,
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.permissions.delete',
+        ctx.log
+      );
 
       return { content: [{ type: 'text', text: `Permission removed: ${permissionId}` }], isError: false };
     }
@@ -1377,11 +1989,16 @@ export async function handleTool(
       const data = validation.data;
 
       // Idempotent behavior: update existing permission for the same principal instead of creating duplicates.
-      const existing = await ctx.getDrive().permissions.list({
-        fileId: data.fileId,
-        fields: 'permissions(id,type,emailAddress,role)',
-        supportsAllDrives: true,
-      });
+      const existing = await withRetry(
+        (signal) => ctx.getDrive().permissions.list({
+          fileId: data.fileId,
+          fields: 'permissions(id,type,emailAddress,role)',
+          supportsAllDrives: true,
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.permissions.list(shareFileLookup)',
+        ctx.log
+      );
 
       const existingPerm = (existing.data.permissions || []).find(
         (p) => p.type === 'user' && (p.emailAddress || '').toLowerCase() === data.emailAddress.toLowerCase(),
@@ -1395,13 +2012,28 @@ export async function handleTool(
           };
         }
 
-        const updated = await ctx.getDrive().permissions.update({
-          fileId: data.fileId,
-          permissionId: existingPerm.id,
-          requestBody: { role: data.role },
-          fields: 'id,type,role,emailAddress',
-          supportsAllDrives: true,
-        });
+        const updated = await withRetry(
+          (signal) => ctx.getDrive().permissions.update({
+            fileId: data.fileId,
+            permissionId: existingPerm.id!,
+            requestBody: { role: data.role },
+            fields: 'id,type,role,emailAddress',
+            supportsAllDrives: true,
+          }, { signal }),
+          { ...ctx.runtimeConfig, retryMax: 0 },
+          'drive.permissions.update(shareFile)',
+          ctx.log
+        );
+
+        if (updated.data.role !== data.role) {
+          return {
+            content: [{
+              type: 'text',
+              text: `Permission update MISMATCH for ${updated.data.emailAddress || data.emailAddress}: requested '${data.role}' but Drive reports ${describeRole(updated.data.role)}. Verify with listPermissions. Permission ID: ${existingPerm.id}`,
+            }],
+            isError: true,
+          };
+        }
 
         return {
           content: [{ type: 'text', text: `Updated existing permission for ${updated.data.emailAddress || data.emailAddress} to ${updated.data.role}. Permission ID: ${updated.data.id}` }],
@@ -1409,20 +2041,47 @@ export async function handleTool(
         };
       }
 
-      const response = await ctx.getDrive().permissions.create({
-        fileId: data.fileId,
-        requestBody: {
-          type: 'user',
-          role: data.role,
-          emailAddress: data.emailAddress,
-        },
-        sendNotificationEmail: data.sendNotificationEmail,
-        fields: 'id,type,role,emailAddress',
-        supportsAllDrives: true,
-      });
+      const response = await withRetry(
+        (signal) => ctx.getDrive().permissions.create({
+          fileId: data.fileId,
+          requestBody: {
+            type: 'user',
+            role: data.role,
+            emailAddress: data.emailAddress,
+          },
+          sendNotificationEmail: data.sendNotificationEmail,
+          ...(data.emailMessage && { emailMessage: data.emailMessage }),
+          fields: 'id,type,role,emailAddress',
+          supportsAllDrives: true,
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.permissions.create(shareFile)',
+        ctx.log
+      );
 
+      const recipient = response.data.emailAddress || data.emailAddress;
+      const permissionId = response.data.id ?? 'unknown';
+      const outcome = await reconcileCreatedPermissionRole(ctx, ctx.getDrive(), data.fileId, response.data, data.role);
+      if (!outcome.ok) {
+        return {
+          content: [{
+            type: 'text',
+            text: `Permission MISMATCH for ${recipient}: ${outcome.detail}. Verify with listPermissions and fix manually. Permission ID: ${permissionId}`,
+          }],
+          isError: true,
+        };
+      }
+      if (outcome.corrected) {
+        return {
+          content: [{
+            type: 'text',
+            text: `Shared file with ${recipient} as ${outcome.role}: Drive initially applied ${describeRole(outcome.initiallyApplied)} instead of the requested '${data.role}' (most likely because ${recipient} already held a permission on this file); that permission's role was changed to '${outcome.role}'. Permission ID: ${permissionId}`,
+          }],
+          isError: false,
+        };
+      }
       return {
-        content: [{ type: 'text', text: `Shared file with ${response.data.emailAddress || data.emailAddress} as ${response.data.role}. Permission ID: ${response.data.id}` }],
+        content: [{ type: 'text', text: `Shared file with ${recipient} as ${outcome.role}. Permission ID: ${permissionId}` }],
         isError: false,
       };
     }
@@ -1432,27 +2091,37 @@ export async function handleTool(
       if (!validation.success) return errorResponse(validation.error.errors[0].message);
       const data = validation.data;
 
-      const source = await ctx.getDrive().files.get({
-        fileId: data.fileId,
-        fields: 'id,name,mimeType,parents',
-        supportsAllDrives: true,
-      });
+      const source = await withRetry(
+        (signal) => ctx.getDrive().files.get({
+          fileId: data.fileId,
+          fields: 'id,name,mimeType,parents',
+          supportsAllDrives: true,
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(pdfSource)',
+        ctx.log
+      );
 
       if (source.data.mimeType !== 'application/pdf') {
         return errorResponse(`File ${data.fileId} is not a PDF (mimeType=${source.data.mimeType || 'unknown'})`);
       }
 
       const parentId = data.parentFolderId || source.data.parents?.[0];
-      const converted = await ctx.getDrive().files.copy({
-        fileId: data.fileId,
-        requestBody: {
-          name: data.newName || `${source.data.name || 'Converted PDF'} (Doc)`,
-          mimeType: 'application/vnd.google-apps.document',
-          ...(parentId ? { parents: [parentId] } : {}),
-        },
-        fields: 'id,name,webViewLink,mimeType',
-        supportsAllDrives: true,
-      });
+      const converted = await withRetry(
+        (signal) => ctx.getDrive().files.copy({
+          fileId: data.fileId,
+          requestBody: {
+            name: data.newName || `${source.data.name || 'Converted PDF'} (Doc)`,
+            mimeType: 'application/vnd.google-apps.document',
+            ...(parentId ? { parents: [parentId] } : {}),
+          },
+          fields: 'id,name,webViewLink,mimeType',
+          supportsAllDrives: true,
+        }, { signal }),
+        { ...ctx.runtimeConfig, retryMax: 0 },
+        'drive.files.copy(pdfToDoc)',
+        ctx.log
+      );
 
       return { content: [{ type: 'text', text: `Converted PDF to Google Doc: ${converted.data.name}\nID: ${converted.data.id}\nLink: ${converted.data.webViewLink}` }], isError: false };
     }
@@ -1462,13 +2131,20 @@ export async function handleTool(
       if (!validation.success) return errorResponse(validation.error.errors[0].message);
       const data = validation.data;
 
-      const list = await ctx.getDrive().files.list({
-        q: `'${data.folderId}' in parents and mimeType='application/pdf' and trashed=false`,
-        pageSize: data.maxResults,
-        fields: 'files(id,name,mimeType)',
-        includeItemsFromAllDrives: true,
-        supportsAllDrives: true,
-      });
+      const list = await withRetry(
+        (signal) => ctx.getDrive().files.list({
+          q: `'${data.folderId}' in parents and mimeType='application/pdf' and trashed=false`,
+          pageSize: data.maxResults,
+          fields: 'files(id,name,mimeType)',
+          // Parent-scoped: two flags only, no corpora=allDrives, so this PDF list
+          // can never be an incompleteSearch partial result that silently skips
+          // files before the conversion loop (#137).
+          ...PARENT_SCOPED_LIST_PARAMS,
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.list(bulkPdf)',
+        ctx.log
+      );
 
       const files = list.data.files || [];
       const results: Array<{ id?: string; name?: string; docId?: string; ok: boolean; error?: string }> = [];
@@ -1476,16 +2152,21 @@ export async function handleTool(
       // Sequential processing is intentional — parallel copies trigger Google API rate limits.
       for (const f of files) {
         try {
-          const converted = await ctx.getDrive().files.copy({
-            fileId: f.id!,
-            requestBody: {
-              name: `${f.name || 'Converted PDF'} (Doc)`,
-              mimeType: 'application/vnd.google-apps.document',
-              parents: [data.folderId],
-            },
-            fields: 'id,name',
-            supportsAllDrives: true,
-          });
+          const converted = await withRetry(
+            (signal) => ctx.getDrive().files.copy({
+              fileId: f.id!,
+              requestBody: {
+                name: `${f.name || 'Converted PDF'} (Doc)`,
+                mimeType: 'application/vnd.google-apps.document',
+                parents: [data.folderId],
+              },
+              fields: 'id,name',
+              supportsAllDrives: true,
+            }, { signal }),
+            { ...ctx.runtimeConfig, retryMax: 0 },
+            'drive.files.copy(bulkPdfToDoc)',
+            ctx.log
+          );
           results.push({ id: f.id ?? undefined, name: f.name ?? undefined, docId: converted.data.id ?? undefined, ok: true });
         } catch (err: any) {
           const message = err?.message || 'Unknown conversion error';
@@ -1507,17 +2188,22 @@ export async function handleTool(
       if (!validation.success) return errorResponse(validation.error.errors[0].message);
       const data = validation.data;
 
-      if (!existsSync(data.localPath)) return errorResponse(`File not found: ${data.localPath}`);
+      if (!hostFileExists(ctx, data.localPath)) return errorResponse(`File not found: ${data.localPath}`);
       const parentId = await ctx.resolveFolderId(data.parentFolderId);
 
       if (!data.split) {
         const fileName = data.namePrefix || basename(data.localPath) || 'upload.pdf';
-        const uploaded = await ctx.getDrive().files.create({
-          requestBody: { name: fileName, parents: [parentId] },
-          media: { mimeType: 'application/pdf', body: createReadStream(data.localPath) },
-          fields: 'id,name,webViewLink',
-          supportsAllDrives: true,
-        });
+        const uploaded = await withRetry(
+          (signal) => ctx.getDrive().files.create({
+            requestBody: { name: fileName, parents: [parentId] },
+            media: { mimeType: 'application/pdf', body: openHostFile(ctx, data.localPath) },
+            fields: 'id,name,webViewLink',
+            supportsAllDrives: true,
+          }, { signal }),
+          { ...ctx.runtimeConfig, retryMax: 0, apiTimeout: UPLOAD_TIMEOUT_MS },
+          'drive.files.create(pdfNoSplit)',
+          ctx.log
+        );
 
         return {
           content: [{ type: 'text', text: `Uploaded PDF without split: ${uploaded.data.name}\nID: ${uploaded.data.id}` }],
@@ -1528,39 +2214,39 @@ export async function handleTool(
       const maxPagesPerChunk = data.maxPagesPerChunk ?? 25;
       const baseName = data.namePrefix || basename(data.localPath, extname(data.localPath));
 
-      let tempDir: string | undefined;
-      try {
-        const splitResult = await splitPdfIntoChunkFiles(data.localPath, maxPagesPerChunk);
-        tempDir = splitResult.tempDir;
+      const sourceBytes = await readHostFile(ctx, data.localPath);
+      return withScratchDir('gdrive-mcp-split-', async (scratch) => {
+        const partNames = await splitPdfIntoChunkFiles(sourceBytes, maxPagesPerChunk, scratch);
 
         const uploadedParts: Array<{ id?: string | null; name?: string | null }> = [];
-        for (let i = 0; i < splitResult.files.length; i++) {
-          const partPath = splitResult.files[i];
+        for (let i = 0; i < partNames.length; i++) {
           const partName = `${baseName}-part-${i + 1}.pdf`;
 
-          const uploaded = await ctx.getDrive().files.create({
-            requestBody: { name: partName, parents: [parentId] },
-            media: { mimeType: 'application/pdf', body: createReadStream(partPath) },
-            fields: 'id,name,webViewLink',
-            supportsAllDrives: true,
-          });
+          const uploaded = await withRetry(
+            (signal) => ctx.getDrive().files.create({
+              requestBody: { name: partName, parents: [parentId] },
+              media: { mimeType: 'application/pdf', body: scratch.open(partNames[i]) },
+              fields: 'id,name,webViewLink',
+              supportsAllDrives: true,
+            }, { signal }),
+            { ...ctx.runtimeConfig, retryMax: 0, apiTimeout: UPLOAD_TIMEOUT_MS },
+            'drive.files.create(pdfPart)',
+            ctx.log
+          );
 
           uploadedParts.push({ id: uploaded.data.id, name: uploaded.data.name });
         }
 
         const lines = uploadedParts.map((p, idx) => `- part ${idx + 1}: ${p.name} (ID: ${p.id})`);
-        return {
+        const result: ToolResult = {
           content: [{
             type: 'text',
             text: `Uploaded split PDF into ${uploadedParts.length} part(s) using maxPagesPerChunk=${maxPagesPerChunk}\n${lines.join('\n')}`,
           }],
           isError: false,
         };
-      } finally {
-        if (tempDir) {
-          await rm(tempDir, { recursive: true, force: true });
-        }
-      }
+        return result;
+      });
     }
 
     case "getRevisions": {
@@ -1568,12 +2254,17 @@ export async function handleTool(
       if (!validation.success) return errorResponse(validation.error.errors[0].message);
       const data = validation.data;
 
-      const response = await ctx.getDrive().revisions.list({
-        fileId: data.fileId,
-        pageSize: data.pageSize,
-        pageToken: data.pageToken,
-        fields: 'nextPageToken,revisions(id,modifiedTime,lastModifyingUser(displayName,emailAddress),keepForever,size,originalFilename)',
-      });
+      const response = await withRetry(
+        (signal) => ctx.getDrive().revisions.list({
+          fileId: data.fileId,
+          pageSize: data.pageSize,
+          pageToken: data.pageToken,
+          fields: 'nextPageToken,revisions(id,modifiedTime,lastModifyingUser(displayName,emailAddress),keepForever,size,originalFilename)',
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.revisions.list',
+        ctx.log
+      );
 
       const revisions: drive_v3.Schema$Revision[] = response.data.revisions || [];
       if (revisions.length === 0) {
@@ -1607,11 +2298,16 @@ export async function handleTool(
 
       try {
         // Get current file metadata to determine restore strategy
-        const current = await ctx.getDrive().files.get({
-          fileId: data.fileId,
-          fields: 'name,mimeType',
-          supportsAllDrives: true,
-        });
+        const current = await withRetry(
+          (signal) => ctx.getDrive().files.get({
+            fileId: data.fileId,
+            fields: 'name,mimeType',
+            supportsAllDrives: true,
+          }, { signal }),
+          ctx.runtimeConfig,
+          'drive.files.get(restoreCurrent)',
+          ctx.log
+        );
 
         const fileMimeType = current.data.mimeType || '';
         const isWorkspaceFile = fileMimeType.startsWith('application/vnd.google-apps.');
@@ -1622,11 +2318,16 @@ export async function handleTool(
         if (isWorkspaceFile) {
           // Workspace files don't support revisions.get with alt=media.
           // Use the revision's exportLinks to fetch content in an editable format.
-          const revision = await ctx.getDrive().revisions.get({
-            fileId: data.fileId,
-            revisionId: data.revisionId,
-            fields: 'id,exportLinks',
-          });
+          const revision = await withRetry(
+            (signal) => ctx.getDrive().revisions.get({
+              fileId: data.fileId,
+              revisionId: data.revisionId,
+              fields: 'id,exportLinks',
+            }, { signal }),
+            ctx.runtimeConfig,
+            'drive.revisions.get(exportLinks)',
+            ctx.log
+          );
 
           const exportLinks = (revision.data.exportLinks as Record<string, string> | null) || {};
 
@@ -1647,27 +2348,49 @@ export async function handleTool(
 
           uploadMimeType = selectedMime;
 
-          // Fetch revision content from the export link using authenticated request
-          const exportResponse = await ctx.authClient.request({ url: exportLinks[selectedMime], responseType: 'stream' });
-          revisionBody = exportResponse.data;
-        } else {
-          // For binary files, download the revision content directly
-          const revision = await ctx.getDrive().revisions.get(
-            { fileId: data.fileId, revisionId: data.revisionId, alt: 'media' },
-            { responseType: 'stream' },
+          // Fetch revision content from the export link using authenticated request.
+          // responseType: 'stream' means this promise settles once the response
+          // headers arrive, not once the body is fully read — the actual transfer
+          // happens later, when toNodeReadable's consumer drains exportResponse.data.
+          // A timeout around this await therefore bounds only the time to obtain
+          // the stream, never a slow download in progress, so it gets the same
+          // full-retry treatment as every other read.
+          const exportResponse = await withRetry(
+            (signal): Promise<any> => ctx.authClient.request({ url: exportLinks[selectedMime], responseType: 'stream', signal }),
+            ctx.runtimeConfig,
+            'authClient.request(restoreRevision.export)',
+            ctx.log
           );
-          revisionBody = revision.data;
+          revisionBody = toNodeReadable(exportResponse.data);
+        } else {
+          // For binary files, download the revision content directly. Same
+          // stream-settles-at-headers reasoning as above applies here.
+          const revision = await withRetry(
+            (signal) => ctx.getDrive().revisions.get(
+              { fileId: data.fileId, revisionId: data.revisionId, alt: 'media' },
+              { responseType: 'stream', signal },
+            ),
+            ctx.runtimeConfig,
+            'drive.revisions.get(restoreRevision.media)',
+            ctx.log
+          );
+          revisionBody = toNodeReadable(revision.data);
           uploadMimeType = fileMimeType || 'application/octet-stream';
         }
 
-        await ctx.getDrive().files.update({
-          fileId: data.fileId,
-          media: {
-            mimeType: uploadMimeType,
-            body: revisionBody,
-          },
-          supportsAllDrives: true,
-        });
+        await withRetry(
+          (signal) => ctx.getDrive().files.update({
+            fileId: data.fileId,
+            media: {
+              mimeType: uploadMimeType,
+              body: revisionBody,
+            },
+            supportsAllDrives: true,
+          }, { signal }),
+          { ...ctx.runtimeConfig, retryMax: 0, apiTimeout: UPLOAD_TIMEOUT_MS },
+          'drive.files.update(restoreRevision)',
+          ctx.log
+        );
 
         const restoreMsg = `Restored file ${data.fileId} (${current.data.name || 'unnamed'}) from revision ${data.revisionId}.`;
         const workspaceWarning = isWorkspaceFile
@@ -1687,8 +2410,11 @@ export async function handleTool(
     }
 
     case "authGetStatus": {
+      const validation = AuthGetStatusSchema.safeParse(args ?? {});
+      if (!validation.success) return errorResponse(validation.error.errors[0].message);
+      const { checkApis = false } = validation.data;
       const tokenPath = getSecureTokenPath();
-      const tokenFileExists = existsSync(tokenPath);
+      const tokenFileExists = secureTokenFileExists();
       let scopeStatus: ReturnType<typeof resolveScopeStatus>;
       try {
         scopeStatus = resolveScopeStatus(ctx);
@@ -1699,9 +2425,59 @@ export async function handleTool(
       const expiryDate = ctx.authClient?.credentials?.expiry_date as number | undefined;
       const expiresInSec = expiryDate ? Math.floor((expiryDate - Date.now()) / 1000) : null;
 
+      // Which auth mode is actually active, and which override env vars are set.
+      // Env-var *presence* forces service-account/external mode over tokens.json,
+      // so a valid-looking token file can be silently bypassed (issue #137).
+      const authMode = getActiveAuthMode();
+      const envOverrides: Record<string, boolean> = {};
+      // Mode-forcing vars come from the single source of truth so this list
+      // can't drift from the modes authenticate() actually selects (#137).
+      for (const varName of allAuthModeOverrideEnvVars()) {
+        envOverrides[varName] = !!process.env[varName];
+      }
+      // These don't force a mode but change which tokens.json is read.
+      envOverrides.GOOGLE_DRIVE_MCP_TOKEN_PATH = !!process.env.GOOGLE_DRIVE_MCP_TOKEN_PATH;
+      envOverrides.XDG_CONFIG_HOME = !!process.env.XDG_CONFIG_HOME;
+
+      // Ask Google who the live Drive client actually is. This is the
+      // load-bearing check for #137: a wrong/empty identity is otherwise
+      // invisible (all calls return empty with no error). On the admin path
+      // this tool tolerates a missing/unbuildable client (zero accounts, a
+      // revoked grant), so getDrive() can throw — capture that as an
+      // unresolved identity rather than crashing the very diagnostic meant to
+      // explain it. getEffectiveIdentity never throws.
+      let drive: drive_v3.Drive | undefined;
+      try {
+        drive = ctx.getDrive();
+      } catch {
+        drive = undefined;
+      }
+      const identityLookup = getEffectiveIdentity(drive);
+      const apisLookup = checkApis ? probeApis(ctx, requestedScopes, drive, identityLookup) : undefined;
+      const [identity, apis] = await Promise.all([identityLookup, apisLookup]);
+
+      const warnings: string[] = [];
+      if (authMode !== 'oauth') {
+        const bypassWarning = describeBypassedTokens(authMode, tokenPath, tokenFileExists);
+        if (bypassWarning) warnings.push(bypassWarning);
+      }
+      if (identity.error) {
+        warnings.push(`Could not resolve the acting Google account via about.get: ${identity.error}`);
+      } else if (!identity.emailAddress) {
+        warnings.push('The acting Google account has no email — this is often an empty or misconfigured service account.');
+      }
+      for (const [api, result] of Object.entries(apis ?? {})) {
+        if (result.status !== 'disabled') continue;
+        const where = result.activationUrl ? `Enable it at ${result.activationUrl}` : `Google said: ${result.message}`;
+        warnings.push(`The ${API_PROBE_LABELS[api as ProbedApi]} API is disabled for the Google Cloud project behind the current credentials. ${where}`);
+      }
+
       const payload = {
+        authMode,
+        identity,
         tokenFilePath: tokenPath,
         tokenFileExists,
+        envOverrides,
         hasAccessToken: !!ctx.authClient?.credentials?.access_token,
         hasRefreshToken: !!ctx.authClient?.credentials?.refresh_token,
         expiryDate: expiryDate || null,
@@ -1709,14 +2485,31 @@ export async function handleTool(
         requestedScopes,
         grantedScopes,
         missingScopes,
+        ...(apis ? { apis } : {}),
+        warnings,
       };
 
-      const status =
-        !tokenFileExists || !payload.hasRefreshToken ? 'needs_reauth' :
-        missingScopes.length > 0 ? 'scope_mismatch' :
-        'ok';
+      const status = computeAuthStatus({
+        authMode,
+        tokenFileExists,
+        hasRefreshToken: payload.hasRefreshToken,
+        grantedScopes,
+        missingScopes,
+        identityError: !!identity.error,
+        warningCount: warnings.length,
+      });
 
-      let text = `Auth status (${status}):\n${JSON.stringify(payload, null, 2)}\n\nSummary: token file ${tokenFileExists ? 'found' : 'missing'}, missing scopes=${missingScopes.length}.`;
+      const identityLine = identity.error
+        ? `identity=UNRESOLVED (${identity.error})`
+        : `identity=${identity.emailAddress || '(no email)'}`;
+
+      const apisLine = apis
+        ? `, APIs: ${Object.entries(apis).map(([api, r]) => `${api} ${r.status}`).join(', ')}`
+        : '';
+      let text = `Auth status (${status}):\n${JSON.stringify(payload, null, 2)}\n\nSummary: mode=${authMode}, ${identityLine}, token file ${tokenFileExists ? 'found' : 'missing'}, missing scopes=${missingScopes.length}${apisLine}.`;
+      if (warnings.length > 0) {
+        text += `\n\n⚠ ${warnings.join('\n⚠ ')}`;
+      }
       if (grantedScopes.length === 0 && payload.hasAccessToken) {
         text += '\nNote: granted scopes may appear empty when the token was loaded from disk. This does not necessarily indicate missing permissions.';
       }
@@ -1758,19 +2551,28 @@ export async function handleTool(
       try {
         let check: { mode: string; [key: string]: unknown };
         if (data.fileId) {
-          const file = await ctx.getDrive().files.get({
-            fileId: data.fileId,
-            fields: 'id,name,mimeType,permissions',
-            supportsAllDrives: true,
-          });
+          const file = await withRetry(
+            (signal) => ctx.getDrive().files.get({
+              fileId: data.fileId!,
+              fields: 'id,name,mimeType,permissions',
+              supportsAllDrives: true,
+            }, { signal }),
+            ctx.runtimeConfig,
+            'drive.files.get(authTest)',
+            ctx.log
+          );
           check = { mode: 'file', fileId: file.data.id, name: file.data.name, mimeType: file.data.mimeType };
         } else {
-          const list = await ctx.getDrive().files.list({
-            pageSize: 1,
-            fields: 'files(id,name,mimeType)',
-            includeItemsFromAllDrives: true,
-            supportsAllDrives: true,
-          });
+          const list = await withRetry(
+            (signal) => ctx.getDrive().files.list({
+              pageSize: 1,
+              fields: 'files(id,name,mimeType)',
+              ...ALL_DRIVES_LIST_PARAMS,
+            }, { signal }),
+            ctx.runtimeConfig,
+            'drive.files.list(authTest)',
+            ctx.log
+          );
           check = { mode: 'list', visibleCount: list.data.files?.length || 0, sample: list.data.files?.[0] || null };
         }
 
@@ -1785,6 +2587,79 @@ export async function handleTool(
           isError: true,
         };
       }
+    }
+
+    case "manage_accounts": {
+      const validation = ManageAccountsSchema.safeParse(args);
+      if (!validation.success) return errorResponse(validation.error.errors[0].message);
+      const { action, account_id } = validation.data;
+
+      try {
+        switch (action) {
+          case 'list': {
+            const payload = {
+              mode: ctx.accountOps.mode,
+              defaultAccount: ctx.accountOps.getDefault() ?? null,
+              accounts: ctx.accountOps.list(),
+            };
+            return {
+              content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+              isError: false,
+            };
+          }
+
+          case 'add': {
+            if (!account_id) return errorResponse(`action 'add' requires account_id (alias).`);
+            const { authUrl, completion, cancel } = await ctx.accountOps.add(account_id);
+            // Give the user up to 5 minutes to complete consent; on timeout, tear down
+            // the embedded OAuth server so its callback port isn't leaked (finding 12).
+            const record = await awaitConsentCompletion(
+              { completion, cancel },
+              ADD_ACCOUNT_CONSENT_TIMEOUT_MS,
+            );
+            const payload = {
+              added: {
+                alias: record.alias,
+                email: record.email,
+                sub: record.sub,
+                pendingIdentity: !!record.pendingIdentity,
+              },
+              authUrl,
+            };
+            return {
+              content: [{
+                type: 'text',
+                text: `Account added.\n${JSON.stringify(payload, null, 2)}`,
+              }],
+              isError: false,
+            };
+          }
+
+          case 'remove': {
+            if (!account_id) return errorResponse(`action 'remove' requires account_id.`);
+            await ctx.accountOps.remove(account_id);
+            return {
+              content: [{ type: 'text', text: `Removed account '${account_id}'.` }],
+              isError: false,
+            };
+          }
+
+          case 'set_default': {
+            const next = resolveSetDefaultTarget(account_id);
+            await ctx.accountOps.setDefault(next);
+            return {
+              content: [{
+                type: 'text',
+                text: next === null ? 'Cleared default account.' : `Set default account to '${next}'.`,
+              }],
+              isError: false,
+            };
+          }
+        }
+      } catch (e: unknown) {
+        return errorResponse(e instanceof Error ? e.message : String(e));
+      }
+      return null;
     }
 
     default:

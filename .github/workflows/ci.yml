@@ -12,13 +12,13 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [20]
+        node-version: [22, 24]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
@@ -32,5 +32,36 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Validate MCP Registry metadata
+        # Blocks on genuinely invalid metadata (exit 1) but soft-passes when the
+        # live registry is merely unreachable (exit 3), so unrelated PRs are not
+        # failed by a registry outage. The release workflow validates again.
+        run: |
+          set +e
+          npm run registry:validate
+          status=$?
+          set -e
+          if [ "$status" -eq 3 ]; then
+            echo "::warning::MCP Registry unreachable; skipping validation gate"
+            exit 0
+          fi
+          exit "$status"
+
       - name: Test
         run: npm test
+
+  docker-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # Build only: nothing is pushed to a registry.
+      - name: Build Docker image
+        run: docker build -t google-drive-mcp:ci .
+
+      - name: Smoke-test the image
+        run: |
+          docker run --rm google-drive-mcp:ci --version
+          docker run --rm google-drive-mcp:ci --help > /dev/null
+          test "$(docker run --rm --entrypoint id google-drive-mcp:ci -un)" = "node"
