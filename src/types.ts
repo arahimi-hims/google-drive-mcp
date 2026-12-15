@@ -1,9 +1,20 @@
 import type { drive_v3, calendar_v3 } from 'googleapis';
 import type { google as GoogleApisType } from 'googleapis';
+import type { RuntimeConfig } from './utils/cliArgs.js';
+import type {
+  AccountRecord,
+  AccountTargeting,
+  AuthMode,
+  RedactedAccountView,
+  ToolOpKind,
+} from './auth/types.js';
 
 export interface ToolResult {
   [key: string]: unknown;
-  content: Array<{ type: string; text: string }>;
+  // `text` blocks carry a string; `image` blocks carry base64 `data` + `mimeType`
+  // (an MCP image content block). Kept as a single widened shape for backward
+  // compatibility with the many `{ type: "text", text }` construction sites.
+  content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
   isError?: boolean;
 }
 
@@ -13,7 +24,11 @@ export interface ToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
+export type HostFilesystemAccess = 'allowed' | 'denied';
+
 export interface ToolContext {
+  // Back-compat: resolves to the active (default) account's client.
+  // New handlers should prefer `resolveAccount` + `getDriveFor` / `googleFor`.
   authClient: any;
   google: typeof GoogleApisType;
   getDrive: () => drive_v3.Drive;
@@ -21,8 +36,59 @@ export interface ToolContext {
   log: (message: string, data?: any) => void;
   resolvePath: (pathStr: string) => Promise<string>;
   resolveFolderId: (input: string | undefined) => Promise<string>;
+  /** ID of a same-named file in the folder, or null. Throws if the lookup fails, so a create never proceeds unchecked. */
   checkFileExists: (name: string, parentFolderId?: string) => Promise<string | null>;
   validateTextFileExtension: (name: string) => void;
+  runtimeConfig: RuntimeConfig;
+
+  /** Stable user identity for the currently acting principal. Team mode sets
+   * this to the bearer's Google `sub`. Single-user mode leaves it undefined
+   * (one local account, no per-user ID). Intended for log attribution; the
+   * human-readable email is stamped onto payloads by `ctx.log` itself rather
+   * than stored here. */
+  userId?: string;
+
+  /** Whether a tool may read or write a path the caller names on the server's
+   * own filesystem. 'allowed' where the server runs for the person who owns
+   * the machine (stdio, HTTP on a loopback bind). 'denied' where the caller is
+   * remote and the server's disk is not theirs: always in team mode, and in
+   * any other mode when the operator sets --no-host-files. Enforced by
+   * src/utils/hostFiles.ts, which treats anything but 'allowed' as denied. */
+  hostFilesystem: HostFilesystemAccess;
+
+  // Multi-account surface (Phase 1: present on context but not yet consumed by tool
+  // handlers — resolver always targets the sole default account).
+  sessionId: string;
+  resolveAccount: (
+    input: string | string[] | undefined,
+    kind: ToolOpKind,
+    acceptableScopes: string[],
+  ) => Promise<AccountTargeting>;
+  getDriveFor: (account: AccountRecord) => Promise<drive_v3.Drive>;
+  getCalendarFor: (account: AccountRecord) => Promise<calendar_v3.Calendar>;
+  getAuthClientFor: (account: AccountRecord) => Promise<any>;
+
+  /** Lifecycle API for `manage_accounts` — lives on ctx to avoid circular deps. */
+  accountOps: AccountOps;
+}
+
+export interface AddAccountResult {
+  /** URL the user visits to complete consent. Shown in tool output. */
+  authUrl: string;
+  /** Resolves when the OAuth callback lands and the record is persisted. */
+  completion: Promise<AccountRecord>;
+  /** Stops the embedded auth server (idempotent). */
+  cancel: () => Promise<void>;
+}
+
+export interface AccountOps {
+  mode: AuthMode;
+  list(): RedactedAccountView[];
+  getDefault(): string | undefined;
+  /** Kick off an OAuth flow for a new account. Caller usually awaits completion. */
+  add(alias: string, opts?: { openBrowser?: boolean }): Promise<AddAccountResult>;
+  remove(alias: string): Promise<void>;
+  setDefault(alias: string | null): Promise<void>;
 }
 
 export function errorResponse(message: string): ToolResult {

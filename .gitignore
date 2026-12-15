@@ -36,6 +36,12 @@ Thumbs.db
 *.swp
 *.swo
 
+# Agent/tool config
+.codex/
+.claude/settings.local.json
+AGENTS.local.md
+CLAUDE.local.md
+
 # Test coverage
 coverage/
 .nyc_output/
